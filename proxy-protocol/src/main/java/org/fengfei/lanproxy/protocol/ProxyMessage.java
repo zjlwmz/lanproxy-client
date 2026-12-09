@@ -31,6 +31,15 @@ public class ProxyMessage {
     /** 用户与代理服务器以及代理客户端与真实服务器连接是否可写状态同步 */
     public static final byte C_TYPE_WRITE_CONTROL = 0x06;
 
+    /** UDP 会话建立（Server → Client，uri=userId, data=lanInfo + userAddress） */
+    public static final byte TYPE_UDP_CONNECT = 0x08;
+
+    /** UDP 数据转发（双向，uri=userId@direction，data=payload + 源地址） */
+    public static final byte P_TYPE_UDP_TRANSFER = 0x09;
+
+    /** Client 向 Server 注册 UDP 数据通道（uri=clientKey） */
+    public static final byte C_TYPE_UDP_REGISTER = 0x0A;
+
     /** 消息类型 */
     private byte type;
 
