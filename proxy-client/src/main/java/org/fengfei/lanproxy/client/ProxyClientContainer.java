@@ -2,6 +2,7 @@ package org.fengfei.lanproxy.client;
 
 import java.net.InetSocketAddress;
 import java.util.Arrays;
+import java.util.concurrent.TimeUnit;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
@@ -17,18 +18,20 @@ import org.fengfei.lanproxy.protocol.IdleCheckHandler;
 import org.fengfei.lanproxy.protocol.ProxyMessage;
 import org.fengfei.lanproxy.protocol.ProxyMessageDecoder;
 import org.fengfei.lanproxy.protocol.ProxyMessageEncoder;
+import org.fengfei.lanproxy.protocol.UdpMessageCodec;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import io.netty.bootstrap.Bootstrap;
+import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
+import io.netty.channel.FixedRecvByteBufAllocator;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.nio.NioEventLoopGroup;
-import io.netty.channel.socket.DatagramChannel;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioDatagramChannel;
 import io.netty.channel.socket.nio.NioSocketChannel;
@@ -54,14 +57,12 @@ public class ProxyClientContainer implements Container, ChannelStatusListener {
 
     private Bootstrap realServerBootstrap;
 
-    /** Client → Server UDP 数据通道 */
-    private Bootstrap udpDataBootstrap;
-
     private Config config = Config.getInstance();
 
     private SSLContext sslContext;
 
     private long sleepTimeMill = 1000;
+    private volatile boolean stopping;
 
     /** Server 端 UDP 数据通道端口，默认 server.port + 10000 */
     private int serverUdpPort;
@@ -102,19 +103,6 @@ public class ProxyClientContainer implements Container, ChannelStatusListener {
                 ch.pipeline().addLast(new ClientChannelHandler(realServerBootstrap, bootstrap, ProxyClientContainer.this));
             }
         });
-
-        // UDP 数据通道 Bootstrap
-        udpDataBootstrap = new Bootstrap();
-        udpDataBootstrap.group(workerGroup);
-        udpDataBootstrap.channel(NioDatagramChannel.class);
-        udpDataBootstrap.option(ChannelOption.SO_RCVBUF, 65536);
-        udpDataBootstrap.option(ChannelOption.SO_SNDBUF, 65536);
-        udpDataBootstrap.handler(new ChannelInitializer<DatagramChannel>() {
-            @Override
-            protected void initChannel(DatagramChannel ch) {
-                ch.pipeline().addLast(new ProxyDatagramChannelHandler());
-            }
-        });
     }
 
     @Override
@@ -124,9 +112,6 @@ public class ProxyClientContainer implements Container, ChannelStatusListener {
                 config.getIntValue("server.port") + 10000);
 
         connectProxyServer();
-
-        // 同时尝试连接 Server 的 UDP 数据通道
-        connectUdpDataChannel();
     }
 
     private ChannelHandler createSslHandler(SSLContext sslContext) {
@@ -136,6 +121,9 @@ public class ProxyClientContainer implements Container, ChannelStatusListener {
     }
 
     private void connectProxyServer() {
+        if (stopping) {
+            return;
+        }
 
         bootstrap.connect(config.getStringValue("server.host"), config.getIntValue("server.port")).addListener(new ChannelFutureListener() {
 
@@ -155,71 +143,72 @@ public class ProxyClientContainer implements Container, ChannelStatusListener {
                     logger.warn("connect proxy server failed", future.cause());
 
                     // 连接失败，发起重连
-                    reconnectWait();
-                    connectProxyServer();
+                    scheduleReconnect(future.channel());
                 }
             }
         });
     }
 
-    /** 连接 Server UDP 数据通道并注册 */
-    private void connectUdpDataChannel() {
-        try {
-            ChannelFuture f = udpDataBootstrap.connect(new InetSocketAddress(serverHost, serverUdpPort)).sync();
-            if (f.isSuccess()) {
-                logger.info("connect server UDP data channel {}:{} success", serverHost, serverUdpPort);
-
-                // 发送注册消息
-                ProxyMessage register = new ProxyMessage();
-                register.setType(ProxyMessage.C_TYPE_UDP_REGISTER);
-                register.setSerialNumber(System.nanoTime());
-                register.setUri(config.getStringValue("client.key"));
-                register.setData(new byte[0]);
-                // 编码后写入 DatagramPacket
-                byte[] uriBytes = config.getStringValue("client.key").getBytes();
-                int bodyLen = 1 + 8 + 1 + uriBytes.length;
-                io.netty.buffer.ByteBuf buf = io.netty.buffer.Unpooled.buffer(4 + bodyLen);
-                buf.writeInt(bodyLen);
-                buf.writeByte(register.getType());
-                buf.writeLong(register.getSerialNumber());
-                buf.writeByte((byte) uriBytes.length);
-                buf.writeBytes(uriBytes);
-                java.net.SocketAddress remote = f.channel().remoteAddress();
-                if (remote instanceof InetSocketAddress) {
-                    f.channel().writeAndFlush(
-                            new io.netty.channel.socket.DatagramPacket(buf, (InetSocketAddress) remote));
-                }
-            } else {
-                logger.info("server UDP data channel not available at {}:{} (UDP support disabled)", serverHost, serverUdpPort);
-            }
-        } catch (Exception e) {
-            logger.info("server UDP data channel connect skipped: {}", e.getMessage());
+    @Override
+    public void udpTokenReceived(final Channel controlChannel, final String token) {
+        if (!controlChannel.isActive() || stopping || token == null
+                || token.length() != UdpMessageCodec.TOKEN_LENGTH) {
+            return;
         }
+
+        ChannelFuture connection = new Bootstrap().group(controlChannel.eventLoop()).channel(NioDatagramChannel.class)
+                .option(ChannelOption.RCVBUF_ALLOCATOR,
+                        new FixedRecvByteBufAllocator(UdpMessageCodec.RECEIVE_BUFFER_SIZE))
+                .option(ChannelOption.SO_RCVBUF, UdpMessageCodec.RECEIVE_BUFFER_SIZE)
+                .handler(new ProxyDatagramChannelHandler(token))
+                .connect(new InetSocketAddress(serverHost, serverUdpPort));
+        final Channel tunnel = connection.channel();
+        final ChannelFutureListener closeTunnel = new ChannelFutureListener() {
+            @Override
+            public void operationComplete(ChannelFuture future) {
+                tunnel.close();
+            }
+        };
+        controlChannel.closeFuture().addListener(closeTunnel);
+        tunnel.closeFuture().addListener(new ChannelFutureListener() {
+            @Override
+            public void operationComplete(ChannelFuture future) {
+                controlChannel.closeFuture().removeListener(closeTunnel);
+                if (controlChannel.isActive() && !stopping) {
+                    controlChannel.eventLoop().schedule(new Runnable() {
+                        @Override
+                        public void run() {
+                            udpTokenReceived(controlChannel, token);
+                        }
+                    }, 2, TimeUnit.SECONDS);
+                }
+            }
+        });
     }
 
     @Override
     public void stop() {
+        stopping = true;
         workerGroup.shutdownGracefully();
     }
 
     @Override
     public void channelInactive(ChannelHandlerContext ctx) {
-        reconnectWait();
-        connectProxyServer();
+        scheduleReconnect(ctx.channel());
     }
 
-    private void reconnectWait() {
-        try {
-            if (sleepTimeMill > 60000) {
-                sleepTimeMill = 1000;
-            }
-
-            synchronized (this) {
-                sleepTimeMill = sleepTimeMill * 2;
-                wait(sleepTimeMill);
-            }
-        } catch (InterruptedException e) {
+    private void scheduleReconnect(Channel channel) {
+        if (stopping) {
+            return;
         }
+        long delay = sleepTimeMill;
+        sleepTimeMill = Math.min(60000, delay * 2);
+        channel.eventLoop().schedule(new Runnable() {
+            @Override
+            public void run() {
+                connectProxyServer();
+            }
+        }, delay, TimeUnit.MILLISECONDS);
     }
 
     public static void main(String[] args) {

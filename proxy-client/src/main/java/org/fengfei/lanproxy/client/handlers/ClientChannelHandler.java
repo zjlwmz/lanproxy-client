@@ -28,6 +28,8 @@ public class ClientChannelHandler extends SimpleChannelInboundHandler<ProxyMessa
 
     private static Logger logger = LoggerFactory.getLogger(ClientChannelHandler.class);
 
+    private boolean udpTokenReceived;
+
     private Bootstrap bootstrap;
 
     private Bootstrap proxyBootstrap;
@@ -52,6 +54,12 @@ public class ClientChannelHandler extends SimpleChannelInboundHandler<ProxyMessa
                 break;
             case ProxyMessage.P_TYPE_TRANSFER:
                 handleTransferMessage(ctx, proxyMessage);
+                break;
+            case ProxyMessage.TYPE_UDP_TOKEN:
+                if (!udpTokenReceived && ClientChannelMannager.getCmdChannel() == ctx.channel()) {
+                    udpTokenReceived = true;
+                    channelStatusListener.udpTokenReceived(ctx.channel(), proxyMessage.getUri());
+                }
                 break;
             default:
                 break;
